@@ -63,7 +63,7 @@ secret_key = os.environ.get("SECRET_KEY")
 if not secret_key:
     raise RuntimeError("SECRET_KEY environment variable is required.")
 
-# app.config["SECRET_KEY"] = secret_key
+app.config["SECRET_KEY"] = secret_key
 # app.config["SQLALCHEMY_DATABASE_URI"] = _normalize_database_url(
 #     os.environ.get("DATABASE_URL", "sqlite:///users.db")
 # )
@@ -219,8 +219,16 @@ class Room(db.Model):
 
 class Message(db.Model):
     __tablename__ = "messages"
+
     __table_args__ = (
         Index("ix_messages_room_id_id", "room_id", "id"),
+
+        Index(
+            "uq_messages_author_client_message_id",
+            "author_id",
+            "client_message_id",
+            unique=True,
+        ),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -240,7 +248,11 @@ class Message(db.Model):
         default=_utcnow,
         server_default=func.now(),
     )
-
+    client_message_id: Mapped[str | None] = mapped_column(
+    String(64),
+    nullable=True,
+    )
+    #  rel
     author: Mapped["User"] = relationship(back_populates="messages")
     room: Mapped["Room"] = relationship(back_populates="messages")
 
@@ -361,16 +373,24 @@ def _user_json(user: User) -> dict[str, Any]:
     }
 
 
-def _message_json(message: Message, author: User | None = None) -> dict[str, Any]:
+def _message_json(
+    message: Message,
+    author: User | None = None,
+) -> dict[str, Any]:
+
     msg_author = author or message.author
+
     return {
         "id": message.id,
         "room_id": message.room_id,
         "author": msg_author.name,
         "author_id": message.author_id,
         "message": message.message,
+        "client_message_id": message.client_message_id,
         "created_at": (
-            message.created_at.isoformat() if message.created_at is not None else None
+            message.created_at.isoformat()
+            if message.created_at is not None
+            else None
         ),
     }
 
@@ -440,39 +460,113 @@ def _get_or_create_direct_room(
     return created or room, True
 
 
+
 def _save_and_broadcast_message(
     user: User,
     room_id: int,
     content: str,
+    client_message_id: str | None = None,
 ) -> tuple[dict[str, Any] | None, str | None, int]:
+
     if not is_room_member(user.id, room_id):
         return None, "You are not a member of this room.", 403
 
     room = db.session.get(Room, room_id)
+
     if room is None:
         return None, "Room not found.", 404
 
+    def find_existing():
+        if client_message_id is None:
+            return None
+
+        return db.session.execute(
+            select(Message).where(
+                Message.author_id == user.id,
+                Message.client_message_id == client_message_id,
+            )
+        ).scalar_one_or_none()
+
+    def resolve_duplicate(existing):
+        if existing is None:
+            return None
+
+        # Never allow one ID to represent different messages.
+        if (
+            existing.room_id != room_id
+            or existing.message != content
+        ):
+            return (
+                None,
+                "This client message ID was already used.",
+                409,
+            )
+
+        return (
+            _message_json(existing, author=user),
+            None,
+            200,
+        )
+
+    # Check whether this message was already processed.
+    existing = find_existing()
+
+    duplicate_result = resolve_duplicate(existing)
+
+    if duplicate_result is not None:
+        return duplicate_result
+
     now = _utcnow()
+
     message = Message(
         author_id=user.id,
         room_id=room_id,
         message=content,
+        client_message_id=client_message_id,
         created_at=now,
     )
+
     room.last_message = content
     room.last_message_at = now
 
     try:
         db.session.add(message)
         db.session.commit()
+
+    except IntegrityError:
+        db.session.rollback()
+
+        # Another request may have inserted this ID
+        # while this request was being processed.
+        existing = find_existing()
+
+        duplicate_result = resolve_duplicate(existing)
+
+        if duplicate_result is not None:
+            return duplicate_result
+
+        app.logger.exception("Message integrity error.")
+
+        return None, "Could not save message.", 500
+
     except SQLAlchemyError:
         db.session.rollback()
+
         app.logger.exception("Could not save message.")
+
         return None, "Could not save message.", 500
 
     payload = _message_json(message, author=user)
-    socketio.emit("new_message", payload, to=f"chat_{room_id}")
+
+    # Broadcast only after the database commit succeeds.
+    socketio.emit(
+        "new_message",
+        payload,
+        to=f"chat_{room_id}",
+    )
+
     return payload, None, 201
+
 
 
 # --------------------------------------------------
@@ -888,35 +982,92 @@ def handle_leave_room(data: Any) -> None:
 
 
 @socketio.on("send_message")
-def handle_send_message(data: Any) -> None:
+def handle_send_message(data: Any) -> dict[str, Any]:
+
     user_id = socket_users.get(request.sid)
-    user = db.session.get(User, user_id) if user_id is not None else None
+
+    user = (
+        db.session.get(User, user_id)
+        if user_id is not None
+        else None
+    )
+
     if user is None:
-        emit("error", {"message": "Authentication required."})
-        return
+        return {
+            "status": "error",
+            "reason": "authentication_required",
+            "error": "Authentication required.",
+        }
 
     if not isinstance(data, dict):
-        emit("error", {"message": "Message must be a JSON object."})
-        return
+        return {
+            "status": "error",
+            "reason": "invalid_payload",
+            "error": "Message must be a JSON object.",
+        }
 
     room_id = data.get("room_id")
     raw_message = data.get("message")
+    client_message_id = data.get("client_message_id")
 
     if not _is_positive_int(room_id):
-        emit("error", {"message": "Invalid room ID."})
-        return
+        return {
+            "status": "error",
+            "reason": "invalid_room_id",
+            "error": "Invalid room ID.",
+        }
+
+    if (
+        not isinstance(client_message_id, str)
+        or not 1 <= len(client_message_id) <= 64
+    ):
+        return {
+            "status": "error",
+            "reason": "invalid_client_message_id",
+            "error": "A valid client message ID is required.",
+        }
+
     if not isinstance(raw_message, str) or not raw_message.strip():
-        emit("error", {"message": "Message must not be empty."})
-        return
+        return {
+            "status": "error",
+            "reason": "empty_message",
+            "error": "Message must not be empty.",
+        }
 
     content = raw_message.strip()
-    if len(content) > 500:
-        emit("error", {"message": "Message is too long."})
-        return
 
-    _, error, _ = _save_and_broadcast_message(user, room_id, content)
+    if len(content) > 500:
+        return {
+            "status": "error",
+            "reason": "message_too_long",
+            "error": "Message is too long.",
+        }
+
+    payload, error, result_status = _save_and_broadcast_message(
+        user=user,
+        room_id=room_id,
+        content=content,
+        client_message_id=client_message_id,
+    )
+
     if error is not None:
-        emit("error", {"message": error})
+        reasons = {
+            403: "forbidden",
+            404: "room_not_found",
+            409: "idempotency_conflict",
+        }
+
+        return {
+            "status": "error",
+            "reason": reasons.get(result_status, "server_error"),
+            "error": error,
+        }
+
+    return {
+        "status": "ok",
+        "message": payload,
+        "duplicate": result_status == 200,
+    }
 
 
 if __name__ == "__main__":
